@@ -15,7 +15,7 @@ Formerly published as *Joplin Claude*.
 - **Write confirmation** — every create/update/delete waits for your Approve/Decline in the panel, with an "Always (this session)" option per request kind; an optional (dangerous, off by default) auto mode approves everything. Enforced server-side, so it applies to both backends
 - **Interactive questions** — the AI can ask a multiple-choice question mid-task; options render as clickable buttons and your click is returned as the answer
 - **Attachments** — paperclip button, drag & drop, or paste an image straight from the clipboard
-- **Conversation history** — the clock button lists past conversations; loading one restores the transcript and resumes the CLI session
+- **Conversation history** — the clock button restores past chats in Aide. Codex uses recent chat text as context in an ephemeral thread.
 - **Long-term memory** (opt-in) — the AI keeps preferences and facts you ask it to remember in a regular Joplin note ("Aide Memory"), injected into every new conversation; visible, editable and synced like any other note
 - **Message actions** — hover any message for a copy button and timestamp; hover a user message to restart the conversation from that point (Claude-desktop style)
 - **Uses your existing CLI login** — no API key to manage; requests go through `claude` / `copilot` with your existing subscription

@@ -1,5 +1,5 @@
-// Codex app-server transport (JSON-RPC over stdio). One process per turn;
-// the thread id survives it and the next turn resumes the thread from disk.
+// Codex app-server transport (JSON-RPC over stdio). Aide starts an ephemeral
+// thread per turn and restores recent text from its own conversation history.
 import { spawn, spawnSync } from 'child_process';
 import { StringDecoder } from 'string_decoder';
 import { existsSync } from 'fs';
@@ -13,6 +13,36 @@ export function splitArgs(text: string): string[] {
   let m: RegExpExecArray | null;
   while ((m = re.exec(text))) out.push(m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3]));
   return out;
+}
+
+export async function startEphemeralCodexThread(
+  client: Pick<CodexClient, 'request'>,
+  params: Record<string, unknown>,
+  history: ReadonlyArray<{ role: string; text: string }>,
+): Promise<string> {
+  const { thread } = await client.request('thread/start', { ...params, ephemeral: true });
+  if (thread?.ephemeral !== true || typeof thread.id !== 'string' || !thread.id) {
+    throw new Error('This Codex app-server did not confirm ephemeral mode. Update the Codex CLI and try again.');
+  }
+
+  // Bound the transcript carried into a fresh thread. Only visible chat text
+  // is replayed, with its original roles, so previous tools are never rerun.
+  const items = [];
+  let remaining = 48000;
+  for (let i = history.length - 1; i >= 0 && remaining > 0; i--) {
+    const { role, text } = history[i];
+    if ((role !== 'user' && role !== 'assistant') || typeof text !== 'string' || !text) continue;
+    const recentText = text.slice(-remaining);
+    remaining -= recentText.length;
+    items.push({
+      type: 'message', role,
+      content: [{ type: role === 'user' ? 'input_text' : 'output_text', text: recentText }],
+    });
+  }
+  if (items.length) {
+    await client.request('thread/inject_items', { threadId: thread.id, items: items.reverse() });
+  }
+  return thread.id;
 }
 
 export class CodexClient {
@@ -78,8 +108,8 @@ export class CodexClient {
     if (!this.closed) this.process.stdin!.write(JSON.stringify(message) + '\n');
   }
 
-  // Graceful shutdown after a finished turn: stdin EOF makes app-server flush
-  // the thread to disk and exit (~50 ms measured). Killed if it lingers.
+  // Graceful shutdown after a finished turn. Killed if stdin EOF does not
+  // make the app-server exit promptly.
   close(): void {
     if (this.closed || this.closing) return;
     this.closing = true;

@@ -10,11 +10,54 @@ const nodePath = require('path');
 const nodeChildProcess = require('child_process');
 
 import { MCP_PROXY_SOURCE } from './mcpSource';
-import { CodexClient, splitArgs } from './codex';
+import { CodexClient, splitArgs, startEphemeralCodexThread } from './codex';
 import { I18nStrings, getI18n, fmt } from './i18n';
+import { automaticNotebookIcon, createNotebookIconScanner, serializeNotebookEmoji } from './notebookIcons';
 
 function escapeHtml(str: string): string {
   return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+const notebookEmojiPattern = (() => {
+  const start = String.raw`^(?!\p{Emoji_Component}(?![\s\S]))`;
+  try {
+    return new RegExp(String.raw`${start}\p{RGI_Emoji}(?![\s\S])`, 'v');
+  } catch (_) {
+    // Older Joplin desktop releases use Electron versions without the v flag.
+    const pictograph = String.raw`(?:\p{Emoji_Modifier_Base}\p{Emoji_Modifier}|(?=\p{Emoji})\p{Extended_Pictographic}\uFE0F?)`;
+    return new RegExp(
+      String.raw`${start}(?:[#*0-9]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|\u{1F3F4}[\u{E0061}-\u{E007A}]+\u{E007F}|${pictograph}(?:\u200D${pictograph})*)(?![\s\S])`,
+      'u',
+    );
+  }
+})();
+
+async function isNotebookIconImage(icon: string): Promise<boolean> {
+  const match = /^data:image\/(png|jpeg);base64,([A-Za-z0-9+/]+={0,2})$/.exec(icon);
+  if (!match || match[0] !== icon) return false;
+  const [, format, base64] = match;
+  const bytes = Buffer.from(base64, 'base64');
+  if (bytes.toString('base64') !== base64) return false;
+
+  const matchesFormat = format === 'png'
+    ? bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
+      && bytes.subarray(-12).toString('hex') === '0000000049454e44ae426082' // IEND chunk.
+    : bytes.subarray(0, 3).toString('hex') === 'ffd8ff' && bytes.subarray(-2).toString('hex') === 'ffd9';
+  if (!matchesFormat) return false;
+
+  // Joplin Desktop runs the plugin in an Electron renderer. Decode the image
+  // there so a matching header alone cannot pass validation.
+  const { Image } = globalThis as typeof globalThis & {
+    Image: new () => { src: string; decode(): Promise<void> };
+  };
+  try {
+    const image = new Image();
+    image.src = icon;
+    await image.decode();
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 /* ======================== Types ======================== */
@@ -41,6 +84,7 @@ const SETTING_BOOL = 3;
 
 joplin.plugins.register({
   onStart: async function () {
+    const notebookIconStart = Date.now();
     const locale = (await joplin.settings.globalValue('locale')) || 'en_US';
     const t: I18nStrings = getI18n(locale);
 
@@ -239,6 +283,11 @@ joplin.plugins.register({
         label: t.sMemoryAuto,
         description: t.sMemoryAutoDesc,
       },
+      'autoNotebookIcons': {
+        section: 'joplinAide', type: SETTING_BOOL, value: true, public: true,
+        label: t.sAutoNotebookIcons,
+        description: t.sAutoNotebookIconsDesc,
+      },
       'autoApproveAll': {
         section: 'joplinAide', type: SETTING_BOOL, value: false, public: true, advanced: true,
         label: t.sAutoApprove,
@@ -387,14 +436,13 @@ joplin.plugins.register({
       },
       {
         name: 'create_notebook',
-        description: 'Create a new notebook, optionally under a parent notebook.',
+        description: 'Create a notebook inside the currently selected notebook unless the user specifies another destination.',
         write: true,
-        confirmSummary: (a) => fmt(t.cCreateNotebook, { title: a.title || '' }),
         inputSchema: {
           type: 'object',
           properties: {
             title: { type: 'string' },
-            parent_id: { type: 'string', description: 'Parent notebook id (optional)' },
+            parent_id: { type: 'string', description: 'Omit to use the currently selected notebook. Pass a parent notebook ID for a different destination or an empty string to create at the top level.' },
           },
           required: ['title'],
         },
@@ -490,7 +538,7 @@ joplin.plugins.register({
       },
       {
         name: 'update_notebook',
-        description: 'Rename a notebook and/or move it under another parent notebook.',
+        description: 'Rename, move, or set the icon of a notebook.',
         write: true,
         confirmSummary: (a) => fmt(t.cUpdateNotebook, { id: a.notebook_id }),
         inputSchema: {
@@ -499,6 +547,7 @@ joplin.plugins.register({
             notebook_id: { type: 'string' },
             title: { type: 'string', description: 'New title' },
             parent_id: { type: 'string', description: 'New parent notebook id ("" for top level)' },
+            icon: { type: 'string', description: 'A single emoji or a base64 PNG/JPEG data URL. Use an empty string to clear the icon.' },
           },
           required: ['notebook_id'],
         },
@@ -605,6 +654,27 @@ joplin.plugins.register({
       return items;
     }
 
+    const automaticIconsEnabled = async () => await joplin.settings.value('autoNotebookIcons') === true;
+    const notebookIconScanner = createNotebookIconScanner({
+      enabled: automaticIconsEnabled,
+      recentNotebooks: (page) => joplin.data.get(['folders'], {
+        page, limit: 100, fields: ['id', 'created_time'], order_by: 'created_time', order_dir: 'DESC',
+      }),
+      getNotebook: (id) => joplin.data.get(['folders', id], { fields: ['title', 'icon'] }),
+      saveIcon: (id, icon) => joplin.data.put(['folders', id], null, { icon }),
+    }, notebookIconStart);
+
+    // Joplin exposes no notebook-create event to plugins.
+    async function watchForNewNotebooks(): Promise<void> {
+      try {
+        await notebookIconScanner.scan();
+      } catch (error) {
+        console.warn('Joplin Aide: could not check for new notebooks', error);
+      } finally {
+        setTimeout(() => { void watchForNewNotebooks(); }, 5000);
+      }
+    }
+
     // <profile>/resources holds attachment files; dataDir is <profile>/plugin-data/<id>.
     // Resolved lazily: dataDir is declared later in onStart (TDZ at this point).
     function getResourcesDir(): string {
@@ -652,15 +722,40 @@ joplin.plugins.register({
       const def = toolDefs.find((d) => d.name === name);
       if (!def) return { result: 'Unknown tool: ' + name, isError: true };
 
+      let notebookParent: { id: string; title?: string } | null = null;
+      if (name === 'create_notebook') {
+        const { parent_id } = args;
+        if (parent_id === undefined) {
+          const selected = await joplin.workspace.selectedFolder();
+          // Joplin also returns synthetic folders for views such as Trash.
+          if (selected && (selected.deleted_time || typeof selected.created_time !== 'number')) {
+            return { result: 'The selected view cannot contain notebooks. Select a notebook or specify a destination.', isError: true };
+          }
+          notebookParent = selected;
+        } else if (typeof parent_id !== 'string') {
+          return { result: 'The parent notebook ID must be a string.', isError: true };
+        } else if (parent_id) {
+          notebookParent = { id: parent_id };
+        }
+      }
+
       if (def.write) {
         // Memory-note updates skip the approval card (opt-out setting) so
         // remembering things stays frictionless. Deletion still asks.
-        const isMemoryWrite = !!memoryNoteId && args && args.note_id === memoryNoteId
-          && name !== 'delete_note'
+        const updatesNote = name === 'update_note' || name === 'append_to_note' || name === 'set_todo_status';
+        const isMemoryWrite = updatesNote && !!memoryNoteId && args?.note_id === memoryNoteId
           && (await joplin.settings.value('memoryAutoApprove')) !== false;
         const needConfirm = (await joplin.settings.value('requireWriteConfirm')) !== false && !isMemoryWrite;
         if (needConfirm) {
-          const summary = def.confirmSummary ? def.confirmSummary(args) : name;
+          let summary: string;
+          if (name === 'create_notebook') {
+            summary = fmt(notebookParent ? t.cCreateNotebookUnder : t.cCreateNotebookTopLevel, {
+              title: args.title || '',
+              parent: notebookParent?.title || notebookParent?.id,
+            });
+          } else {
+            summary = def.confirmSummary ? def.confirmSummary(args) : name;
+          }
           const ok = await requestConfirm(summary, name);
           if (!ok) return { result: 'The user DECLINED this operation. Do not retry it; ask the user what they would like instead.', isError: true };
         }
@@ -818,6 +913,19 @@ joplin.plugins.register({
           const patch: any = {};
           if (args.title !== undefined) patch.title = args.title;
           if (args.parent_id !== undefined) patch.parent_id = args.parent_id;
+          const { icon } = args;
+          if (icon !== undefined) {
+            if (icon === '') {
+              patch.icon = '';
+            } else if (typeof icon === 'string' && notebookEmojiPattern.test(icon)) {
+              patch.icon = serializeNotebookEmoji(icon);
+            } else if (typeof icon === 'string' && await isNotebookIconImage(icon)) {
+              // Joplin's FolderIconType.DataUrl is 2.
+              patch.icon = JSON.stringify({ type: 2, dataUrl: icon, emoji: '', name: '' });
+            } else {
+              return { result: 'The notebook icon must be a single emoji or a valid base64 PNG/JPEG data URL.', isError: true };
+            }
+          }
           if (Object.keys(patch).length === 0) return { result: 'Nothing to update.', isError: true };
           await joplin.data.put(['folders', args.notebook_id], null, patch);
           return { result: 'Notebook updated.' };
@@ -845,8 +953,12 @@ joplin.plugins.register({
         }
         case 'create_notebook': {
           const payload: any = { title: args.title };
-          if (args.parent_id) payload.parent_id = args.parent_id;
+          if (notebookParent) payload.parent_id = notebookParent.id;
+          if (typeof args.title === 'string' && await automaticIconsEnabled()) {
+            payload.icon = automaticNotebookIcon(args.title);
+          }
           const created = await joplin.data.post(['folders'], null, payload);
+          notebookIconScanner.markHandled(created.id);
           return { result: { id: created.id, title: created.title } };
         }
         case 'delete_note': {
@@ -1839,7 +1951,13 @@ joplin.plugins.register({
         } else input[0].text += '\n[The user attached a file. Read it from disk:] ' + a.filePath;
       }
       runBackend = 'codex';
+      const history = currentConv?.messages?.slice() || [];
+      sessionId = '';
       record('user', prompt);
+      if (currentConv) {
+        currentConv.sessionId = '';
+        currentConv.backend = 'codex';
+      }
       pendingAttachments = [];
       post({ name: 'attachmentsCleared' });
       post({ name: 'busy', busy: true });
@@ -2011,25 +2129,9 @@ joplin.plugins.register({
           } },
         };
         if (model) params.model = model;
-        let result: any = null;
-        if (sessionId) {
-          try {
-            result = await client.request('thread/resume', { ...params, threadId: sessionId, excludeTurns: true });
-          } catch (error: any) {
-            // Thread gone (cleaned ~/.codex, foreign id from history...):
-            // say so and continue in a fresh thread instead of failing every
-            // retry with the same error.
-            if (finished) return;
-            post({ name: 'error', text: fmt(t.codexResumeFailed, { err: String(error && error.message ? error.message : error).slice(0, 300) }) });
-            sessionId = '';
-            sessionAllowed = {};
-          }
-        }
-        if (!result) result = await client.request('thread/start', params);
+        const threadId = await startEphemeralCodexThread(client, params, history);
         if (finished) return;
-        sessionId = String(result.thread.id);
-        if (currentConv) { currentConv.sessionId = sessionId; currentConv.backend = 'codex'; saveHistory(); }
-        const turnParams: any = { threadId: sessionId, input };
+        const turnParams: any = { threadId, input };
         if (effort) turnParams.effort = effort;
         await client.request('turn/start', turnParams);
       } catch (error: any) { finish(error); }
@@ -2330,7 +2432,7 @@ joplin.plugins.register({
         if (conv) {
           killChild();
           currentConv = conv;
-          sessionId = conv.sessionId || '';
+          sessionId = conv.backend === 'codex' ? '' : conv.sessionId || '';
           // Pre-dual-backend conversations carry no backend field - they
           // were all Claude sessions.
           sessionBackend = sessionId ? (conv.backend || 'claude') : '';
@@ -2402,5 +2504,6 @@ joplin.plugins.register({
         }
       }
     });
+    void watchForNewNotebooks();
   },
 });

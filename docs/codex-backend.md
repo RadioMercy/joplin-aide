@@ -8,10 +8,10 @@ effort are optional; an empty value keeps the Codex default.
 
 ## Mechanics
 
-- Each turn spawns `codex app-server` (JSON-RPC over stdio) and resumes the
-  previous thread by id, so history stays on Codex's side like the other CLIs.
-  The process gets stdin EOF once `turn/completed` arrives, flushes the thread
-  to disk and exits (~50 ms measured); the panel stays busy until it has.
+- Each turn starts an ephemeral thread over `codex app-server` (JSON-RPC over
+  stdio). The thread stays out of Codex's saved thread list. Aide restores
+  recent user and assistant text from its own chat history for follow-ups.
+  The process exits after `turn/completed`.
 - The Joplin tools reach Codex through the existing MCP proxy, configured per
   thread via `thread/start` `config.mcp_servers.joplin`. Nothing is written to
   the user's `~/.codex`.
@@ -35,8 +35,6 @@ effort are optional; an empty value keeps the Codex default.
   built-in web search, mirroring the Claude backend's WebSearch/WebFetch
   defaults.
 - Stop kills the process tree (taskkill /T on Windows) and cancels open cards.
-  If `thread/resume` fails (thread deleted, foreign id), the plugin reports it
-  and continues in a fresh thread instead of failing every retry.
 
 ## Manual checks in Joplin
 
@@ -55,7 +53,7 @@ effort are optional; an empty value keeps the Codex default.
 
 `node scripts/test-codex.cjs` covers JSON-RPC response routing, split UTF-8
 streaming, request rejection and disconnect cleanup with a fake process.
-`--live` additionally runs the installed app-server: initialize, `model/list`,
-and discovery of a synthetic note tool through the real Aide MCP proxy. It
-does not call a model. `node scripts/test-busy.cjs` covers the panel's busy
+`--live` additionally checks transcript restoration, omission from the saved
+thread list, and discovery of a synthetic note tool through the real Aide MCP
+proxy. It does not call a model. `node scripts/test-busy.cjs` covers the panel's busy
 lock ordering and the host's concurrent-start guard.

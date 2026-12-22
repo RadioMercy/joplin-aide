@@ -10,7 +10,7 @@ const source = ts.transpileModule(fs.readFileSync(require('node:path').join(__di
 function load(childProcess, timers = { setTimeout, clearTimeout }) {
   const exports = {};
   vm.runInNewContext(source, { exports, require: name => name === 'child_process' ? childProcess : require(name), process, ...timers });
-  return exports.CodexClient;
+  return exports;
 }
 
 async function test() {
@@ -19,7 +19,7 @@ async function test() {
   const sent = [];
   child.stdin.write = text => sent.push(JSON.parse(text));
   const events = []; const errors = [];
-  const Client = load({ spawn: () => child });
+  const { CodexClient: Client, startEphemeralCodexThread } = load({ spawn: () => child });
   const client = new Client('test.exe', event => events.push(event), error => errors.push(error));
   const request = client.request('initialize', {});
   child.stdout.emit('data', Buffer.from(JSON.stringify({ id: sent[0].id, result: { ok: true } }) + '\n'));
@@ -39,14 +39,40 @@ async function test() {
   console.log('PASS: RPC responses, errors, split UTF-8 streaming and disconnect cleanup');
 
   // Joplin's plugin sandbox can return numeric timer IDs, unlike Node.
-  const numericClient = load({ spawn: () => child }, { setTimeout: () => 42, clearTimeout() {} });
+  const { CodexClient: numericClient } = load({ spawn: () => child }, { setTimeout: () => 42, clearTimeout() {} });
   child.stdin.end = () => {};
   const closing = new numericClient('test.exe', () => {}, () => {});
   assert.doesNotThrow(() => closing.close(), 'Shutdown must work with numeric timer IDs');
   console.log('PASS: shutdown with plugin-style numeric timers');
 
+  const requests = [];
+  const mock = { request: async (method, params) => {
+    requests.push(JSON.parse(JSON.stringify({ method, params })));
+    return { thread: { id: 'temporary', ephemeral: true } };
+  } };
+  const history = [
+    { role: 'user', text: 'I prefer short answers.' },
+    { role: 'tool', text: 'read_note' },
+    { role: 'assistant', text: 'Understood.' },
+  ];
+  assert.equal(await startEphemeralCodexThread(mock, { ephemeral: false }, history), 'temporary');
+  assert.deepEqual(requests, [
+    { method: 'thread/start', params: { ephemeral: true } },
+    { method: 'thread/inject_items', params: { threadId: 'temporary', items: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: history[0].text }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: history[2].text }] },
+    ] } },
+  ]);
+  requests.length = 0;
+  await assert.rejects(startEphemeralCodexThread({ request: async (method) => {
+    requests.push(method);
+    return { thread: { id: 'durable', ephemeral: false } };
+  } }, {}, history), /did not confirm ephemeral mode/);
+  assert.deepEqual(requests, ['thread/start']);
+  console.log('PASS: ephemeral threads, chat replay and rejection of durable threads');
+
   if (process.argv.includes('--live')) {
-    const NativeClient = load(require('node:child_process'));
+    const { CodexClient: NativeClient } = load(require('node:child_process'));
     let stopping = false;
     const live = new NativeClient('codex', () => {}, error => { if (!stopping) console.error(error.message); });
     try {
@@ -67,16 +93,17 @@ async function test() {
       });
       await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
       try {
-        const result = await live.request('thread/start', {
-          ephemeral: true, cwd: process.cwd(), sandbox: 'read-only', approvalPolicy: 'on-request',
+        const threadId = await startEphemeralCodexThread(live, {
+          cwd: process.cwd(), sandbox: 'read-only', approvalPolicy: 'on-request',
           developerInstructions: 'Protocol test only. Do not run tools.',
           config: { 'mcp_servers.joplin': {
             command: process.execPath, args: ['-e', proxyExports.MCP_PROXY_SOURCE],
             env: { JOPLIN_AIDE_PORT: String(server.address().port) }, required: true, tool_timeout_sec: 180,
           } },
-        });
-        assert.ok(result.thread.id);
-        const status = await live.request('mcpServerStatus/list', { threadId: result.thread.id });
+        }, history);
+        const { data } = await live.request('thread/list', {});
+        assert.ok(!data.some(thread => thread.id === threadId), 'Ephemeral thread is absent from the saved list');
+        const status = await live.request('mcpServerStatus/list', { threadId });
         const joplin = status.data.find(item => item.name === 'joplin');
         assert.ok(joplin, 'Joplin MCP server registered');
         assert.ok(JSON.stringify(joplin.tools).includes('aide_test_read'), 'Synthetic note tool discovered');
